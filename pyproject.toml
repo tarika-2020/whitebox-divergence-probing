@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "whitebox-probe"
+version = "0.1.0"
+description = "White-box divergence probing scaffold for agentic failure forecasting."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [
+  { name = "OpenAI Codex" }
+]
+dependencies = []
+
+[project.optional-dependencies]
+ml = [
+  "numpy>=1.26",
+  "scikit-learn>=1.5",
+  "matplotlib>=3.8",
+]
+models = [
+  "torch>=2.3",
+  "transformers>=4.41",
+]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.scripts]
+whitebox-probe = "whitebox_probe.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["whitebox_probe*"]
+
