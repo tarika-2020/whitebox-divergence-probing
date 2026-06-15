@@ -77,6 +77,13 @@ Implemented strengthening pieces:
 - Stronger probability baselines including entropy, negative log-probability, perplexity proxy, and negative top-token margin.
 - AUROC/AUPRC bootstrap confidence intervals, expected calibration error, split summaries, and integrity reports.
 - Pilot summary artifacts with success/failure counts, parse failure rate, tool error rate, positive label rate, and average steps per trajectory.
+- Structured-output hardening for brittle small-model behavior:
+  - near-valid/truncated JSON repair
+  - `Action:` / `Arguments:` fallback parsing
+  - repeated failed tool-call warnings in the prompt
+  - missing required-argument recovery from prior successful arguments and obvious user-query identifiers
+- Multi-model real-task sweep support in [scripts/run_real_task_smoke.py](/abs/path/c:/Users/Admin/VSCodeProjects/Whitebox_Probe/scripts/run_real_task_smoke.py), including ordered runs and per-model artifact directories.
+- Qwen3 chat-template support with `enable_thinking=False` through model-specific chat template kwargs.
 
 New artifacts produced by strengthened runs:
 
@@ -115,6 +122,8 @@ What the real smoke runs taught us:
 - Short decode budgets can silently truncate structured JSON, so generation length is now a real experimental variable rather than just an efficiency knob.
 - The original default success fallback was too optimistic. A trajectory that never reaches an environment-defined success condition is now treated as unsuccessful.
 - The baseline intervention should stay disabled during dataset collection. An untrained controller can interfere too early and contaminate the natural failure distribution.
+- The first real `Qwen2.5-1.5B` pilot was scientifically useful but too degenerate for scaling: `19/20` failures, heavy repeated tool loops, and enough parse failures that some probability baselines became trivially strong.
+- The next evaluation step is therefore a hardened rerun on stronger models, starting with `Qwen/Qwen3-4B` and then `Qwen/Qwen2.5-3B-Instruct`.
 
 Current interpretation:
 
@@ -195,6 +204,7 @@ The immediate goals are:
 3. Train the first real probes on that pilot dataset with trajectory-level splits.
 4. Check whether hidden-state probes outperform token-probability baselines at short lead times.
 5. Re-enable intervention only after a real validation-calibrated threshold exists.
+6. Run the next hardened pilot as a model sweep, with `Qwen3` first and `Qwen2.5` second, so we can compare failure profiles under the same task slice.
 
 The medium-term goals are:
 

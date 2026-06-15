@@ -38,6 +38,7 @@ class ExperimentConfig:
     temperature: float = 0.0
     trust_remote_code: bool = False
     tau_bench_split: str = "test"
+    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)

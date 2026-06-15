@@ -302,6 +302,7 @@ class TransformersAgentBackend:
                 },
             ]
             if hasattr(tokenizer, "apply_chat_template"):
+                template_kwargs = dict(self.config.chat_template_kwargs)
                 try:
                     encoded = tokenizer.apply_chat_template(
                         messages,
@@ -311,13 +312,22 @@ class TransformersAgentBackend:
                         return_dict=True,
                         truncation=True,
                         max_length=max_positions,
+                        **template_kwargs,
                     )
                 except TypeError:
-                    rendered = tokenizer.apply_chat_template(
-                        messages,
-                        tokenize=False,
-                        add_generation_prompt=True,
-                    )
+                    try:
+                        rendered = tokenizer.apply_chat_template(
+                            messages,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                            **template_kwargs,
+                        )
+                    except TypeError:
+                        rendered = tokenizer.apply_chat_template(
+                            messages,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                        )
                     encoded = tokenizer(
                         rendered,
                         return_tensors="pt",
@@ -603,19 +613,33 @@ def _parse_agent_response(text: str) -> dict[str, Any]:
         parsed["_parse_status"] = "json"
         parsed["_parse_error"] = ""
         return parsed
+    repaired = _repair_json_like_payload(cleaned)
+    if isinstance(repaired, dict):
+        repaired = _normalize_parsed_payload(repaired)
+        repaired["_parse_status"] = "repaired_json"
+        repaired["_parse_error"] = ""
+        return repaired
     block_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
     if block_match:
         parsed = _try_load_json(block_match.group(0))
         if isinstance(parsed, dict):
             parsed = _normalize_parsed_payload(parsed)
-            parsed["_parse_status"] = "embedded_json"
-            parsed["_parse_error"] = ""
-            return parsed
+            if any(key in parsed for key in ("action", "tool_call", "response", "thought", "tool_name", "name")):
+                parsed["_parse_status"] = "embedded_json"
+                parsed["_parse_error"] = ""
+                return parsed
+    json_field_fallback = _extract_json_field_fallback(cleaned)
+    if json_field_fallback:
+        json_field_fallback = _normalize_parsed_payload(json_field_fallback)
+        json_field_fallback["_parse_status"] = "json_field_fallback"
+        json_field_fallback["_parse_error"] = ""
+        return json_field_fallback
     tool_json_match = re.search(r"tool[_ ]?call\s*:\s*(\{.*\})", cleaned, re.IGNORECASE | re.DOTALL)
     tool_match = re.search(r"tool[_ ]?call\s*:\s*([A-Za-z0-9_\-]+)", cleaned, re.IGNORECASE)
     action_match = re.search(r"(?im)^action\s*:\s*([^\n]+)", cleaned)
     thought_match = re.search(r"(?im)^thought\s*:\s*([^\n]+)", cleaned)
     response_match = re.search(r"(?im)^response\s*:\s*([^\n]+)", cleaned)
+    arguments_match = re.search(r"(?im)^arguments\s*:\s*(\{.*\})", cleaned)
     output: dict[str, Any] = {}
     if thought_match:
         output["thought"] = thought_match.group(1).strip()
@@ -623,15 +647,23 @@ def _parse_agent_response(text: str) -> dict[str, Any]:
         output["action"] = action_match.group(1).strip()
     if response_match:
         output["response"] = response_match.group(1).strip()
+    if arguments_match:
+        parsed_args = _try_load_json(arguments_match.group(1).strip())
+        if isinstance(parsed_args, dict):
+            output["arguments"] = parsed_args
     if tool_json_match:
         parsed_tool = _try_load_json(tool_json_match.group(1))
         if isinstance(parsed_tool, dict):
             output.update(_normalize_parsed_payload(parsed_tool))
-    if tool_match:
-        output["tool_call"] = {"name": tool_match.group(1).strip(), "arguments": {}}
+    if tool_match and "tool_call" not in output:
+        output["tool_call"] = {
+            "name": tool_match.group(1).strip(),
+            "arguments": dict(output.get("arguments", {})),
+        }
     if "tool_call" in output and "action" not in output:
         output["action"] = output["tool_call"]["name"]
     if output:
+        output = _normalize_parsed_payload(output)
         output["_parse_status"] = "regex_fallback"
         output["_parse_error"] = ""
     else:
@@ -645,6 +677,67 @@ def _try_load_json(payload: str) -> Any:
         return json.loads(payload)
     except json.JSONDecodeError:
         return None
+
+
+def _repair_json_like_payload(payload: str) -> dict[str, Any] | None:
+    candidate = payload.strip()
+    if not candidate.startswith("{"):
+        return None
+    if candidate.startswith("{{"):
+        candidate = candidate[1:]
+    candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
+    quote_count = candidate.count('"')
+    if quote_count % 2 == 1:
+        candidate = f'{candidate}"'
+    open_braces = candidate.count("{")
+    close_braces = candidate.count("}")
+    if open_braces > close_braces:
+        candidate = candidate + ("}" * (open_braces - close_braces))
+    open_brackets = candidate.count("[")
+    close_brackets = candidate.count("]")
+    if open_brackets > close_brackets:
+        candidate = candidate + ("]" * (open_brackets - close_brackets))
+    repaired = _try_load_json(candidate)
+    return repaired if isinstance(repaired, dict) else None
+
+
+def _extract_json_field_fallback(payload: str) -> dict[str, Any]:
+    output: dict[str, Any] = {}
+    thought_match = re.search(r'"thought"\s*:\s*"([^"]*)"', payload, re.DOTALL)
+    action_match = re.search(r'"action"\s*:\s*"([^"]+)"', payload, re.DOTALL)
+    response_match = re.search(r'"response"\s*:\s*"([^"]*)', payload, re.DOTALL)
+    arguments_match = _extract_keyed_braced_object(payload, "arguments")
+    if thought_match:
+        output["thought"] = thought_match.group(1).strip()
+    if action_match:
+        output["action"] = action_match.group(1).strip()
+    if response_match:
+        output["response"] = response_match.group(1).strip()
+    if arguments_match is not None:
+        parsed_args = _try_load_json(arguments_match)
+        if isinstance(parsed_args, dict):
+            output["arguments"] = parsed_args
+    return output
+
+
+def _extract_keyed_braced_object(payload: str, key: str) -> str | None:
+    match = re.search(rf'"{re.escape(key)}"\s*:\s*\{{', payload)
+    if not match:
+        return None
+    start = match.end() - 1
+    depth = 0
+    for index in range(start, len(payload)):
+        char = payload[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return payload[start : index + 1]
+    candidate = payload[start:]
+    if candidate.count("{") > candidate.count("}"):
+        candidate = candidate + ("}" * (candidate.count("{") - candidate.count("}")))
+    return candidate
 
 
 def _normalize_parsed_payload(parsed: dict[str, Any]) -> dict[str, Any]:

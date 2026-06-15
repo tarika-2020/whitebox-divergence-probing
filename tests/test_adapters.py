@@ -18,6 +18,29 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(parsed["_parse_status"], "parse_failed")
         self.assertIn("supported JSON", parsed["_parse_error"])
 
+    def test_parse_truncated_json_recovers_tool_call(self) -> None:
+        parsed = _parse_agent_response(
+            '{'
+            '"thought":"Look up the order",'
+            '"action":"get_order_details",'
+            '"arguments":{"order_id":"28236"},'
+            '"response":"I found'
+        )
+        self.assertEqual(parsed["action"], "get_order_details")
+        self.assertEqual(parsed["tool_call"]["name"], "get_order_details")
+        self.assertEqual(parsed["tool_call"]["arguments"]["order_id"], "28236")
+        self.assertIn(parsed["_parse_status"], {"repaired_json", "json_field_fallback"})
+
+    def test_parse_action_arguments_lines_recovers_arguments(self) -> None:
+        parsed = _parse_agent_response(
+            'Thought: Need user lookup\n'
+            'Action: find_user_id_by_email\n'
+            'Arguments: {"email":"yusufrossi@example.com"}'
+        )
+        self.assertEqual(parsed["tool_call"]["name"], "find_user_id_by_email")
+        self.assertEqual(parsed["tool_call"]["arguments"]["email"], "yusufrossi@example.com")
+        self.assertEqual(parsed["_parse_status"], "regex_fallback")
+
     def test_mock_environment_returns_environment_result(self) -> None:
         env = MockRetailEnvironment()
         result = env.apply(

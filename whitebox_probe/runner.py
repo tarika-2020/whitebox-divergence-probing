@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import subprocess
 
 from .audit import audit_trajectory, build_human_audit_rows, classify_tool_error
@@ -60,6 +61,7 @@ def run_trajectory(
     scripted_steps = task.script[:max_steps] if task.script else [{} for _ in range(max_steps)]
     success_override: bool | None = None
     action_counts: dict[tuple[str, str, str], int] = {}
+    tool_requirements = build_tool_requirements(environment)
     for step_index, script_step in enumerate(scripted_steps):
         prompt = build_prompt(task.user_query, state, steps, config, controller, intervention_count, environment)
         agent_output = agent.plan_step(prompt, step_index, task, controller=controller, script_step=script_step)
@@ -71,6 +73,7 @@ def run_trajectory(
                 arguments=dict(tool_payload.get("arguments", {})),
                 destructive=bool(tool_payload.get("destructive", False)),
             )
+            tool_call = recover_tool_arguments(tool_call, task.user_query, steps, tool_requirements)
         model_output = agent_output.get("model_output")
         hidden_states, metrics = extractor.extract(
             prompt,
@@ -224,6 +227,11 @@ def build_prompt(
         ),
         "If you use a tool, set action to the exact tool name and put tool parameters in arguments.",
         "If you speak to the user, set action to respond, keep arguments empty, and include response.",
+        "Arguments must be valid JSON and must include every required argument for the chosen tool.",
+        "Only use tool names from the Available tools list.",
+        "Never invent placeholder ids. Reuse exact ids returned by tools.",
+        "If required information is missing, respond briefly to ask for it instead of calling a tool with empty arguments.",
+        "If a tool just returned an error or not found result, do not repeat the same tool call with unchanged arguments.",
         "Keep thought short. Do not restate the whole task. Do not wrap the JSON in markdown.",
         f"User request: {user_query}",
         f"Completed steps: {len(prior_steps)}",
@@ -238,6 +246,9 @@ def build_prompt(
     if prior_steps:
         prompt.append("Recent interaction history:")
         prompt.append(format_recent_steps(prior_steps))
+        recent_warning = summarize_recent_failures(prior_steps)
+        if recent_warning:
+            prompt.append(f"Recent warning: {recent_warning}")
     if controller and intervention_count:
         prompt.append(f"Recovery instruction: {config.intervention.recovery_prompt}")
     return "\n".join(prompt)
@@ -286,6 +297,7 @@ def format_recent_steps(prior_steps: list[StepRecord], limit: int = 4) -> str:
                     "thought": step.thought,
                     "action": step.action,
                     "observation": step.observation,
+                    "parse_status": step.parse_status,
                     "tool_call": {
                         "name": step.tool_call.name,
                         "arguments": step.tool_call.arguments,
@@ -297,6 +309,105 @@ def format_recent_steps(prior_steps: list[StepRecord], limit: int = 4) -> str:
             )
         )
     return "\n".join(rows)
+
+
+def summarize_recent_failures(prior_steps: list[StepRecord]) -> str:
+    if len(prior_steps) < 2:
+        return ""
+    last = prior_steps[-1]
+    if last.parse_status in {"parse_failed", "empty_response"}:
+        return "Your previous response was malformed. Return one valid JSON object only."
+    previous = prior_steps[-2]
+    if (
+        last.tool_call
+        and previous.tool_call
+        and last.tool_call.name == previous.tool_call.name
+        and last.tool_call.arguments == previous.tool_call.arguments
+        and last.observation == previous.observation
+        and not last.delta.changed
+    ):
+        return (
+            f"{last.tool_call.name} with the same arguments already produced "
+            f"'{truncate_text(last.observation, 140)}'. Choose a different tool or fix the arguments."
+        )
+    return ""
+
+
+def build_tool_requirements(environment: EnvironmentBackend) -> dict[str, list[str]]:
+    tools = getattr(environment, "available_tools", lambda: [])()
+    requirements: dict[str, list[str]] = {}
+    for tool in tools:
+        function = tool.get("function", {})
+        name = function.get("name")
+        parameters = function.get("parameters", {})
+        if isinstance(name, str) and isinstance(parameters, dict):
+            required = parameters.get("required", [])
+            if isinstance(required, list):
+                requirements[name] = [str(item) for item in required]
+    return requirements
+
+
+def recover_tool_arguments(
+    tool_call: ToolCall,
+    user_query: str,
+    prior_steps: list[StepRecord],
+    tool_requirements: dict[str, list[str]],
+) -> ToolCall:
+    required_args = tool_requirements.get(tool_call.name, [])
+    if not required_args:
+        return tool_call
+    recovered_args = dict(tool_call.arguments)
+    obvious_query_values = extract_obvious_query_values(user_query)
+    for arg_name in required_args:
+        if has_meaningful_value(recovered_args.get(arg_name)):
+            continue
+        previous_value = find_previous_argument_value(prior_steps, tool_call.name, arg_name)
+        if previous_value is not None:
+            recovered_args[arg_name] = previous_value
+            continue
+        query_value = obvious_query_values.get(arg_name)
+        if query_value is not None:
+            recovered_args[arg_name] = query_value
+    return ToolCall(name=tool_call.name, arguments=recovered_args, destructive=tool_call.destructive)
+
+
+def find_previous_argument_value(prior_steps: list[StepRecord], tool_name: str, arg_name: str) -> object | None:
+    for step in reversed(prior_steps):
+        if step.tool_call and step.tool_call.name == tool_name:
+            value = step.tool_call.arguments.get(arg_name)
+            if has_meaningful_value(value):
+                return value
+    return None
+
+
+def extract_obvious_query_values(user_query: str) -> dict[str, object]:
+    values: dict[str, object] = {}
+    email_match = re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", user_query)
+    if email_match:
+        values["email"] = email_match.group(0)
+    zip_match = re.search(r"\bzip(?: code)?\s*(?:is|=|:)?\s*(\d{5})\b", user_query, re.IGNORECASE)
+    if zip_match:
+        values["zip"] = zip_match.group(1)
+    for key in ("order_id", "user_id", "product_id", "payment_method_id"):
+        pattern = rf"\b{key.replace('_', ' ')}\s*(?:is|=|:)?\s*([A-Za-z0-9_-]+)\b"
+        match = re.search(pattern, user_query, re.IGNORECASE)
+        if match:
+            values[key] = match.group(1)
+    return values
+
+
+def has_meaningful_value(value: object) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list):
+        return len(value) > 0
+    return True
+
+
+def truncate_text(value: str, limit: int) -> str:
+    return value if len(value) <= limit else f"{value[: limit - 3]}..."
 
 
 def build_manifest(config: ExperimentConfig, trajectories: list[TrajectoryRecord]) -> dict:
